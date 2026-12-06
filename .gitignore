@@ -1,14 +1,23 @@
+# Gradle and build output
+.gradle/
+**/build/
+gradle/gradle-daemon-jvm.properties
 *.iml
-.gradle
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+
+# Local Android SDK configuration
+local.properties
+
+# Android native build output
+.externalNativeBuild/
+.cxx/
+captures/
+
+# IDE metadata
+.idea/
+!.idea/codeStyles/
+!.idea/codeStyles/**
+!.idea/runConfigurations/
+!.idea/runConfigurations/**
+
+# OS files
 .DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
