@@ -4,83 +4,125 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.media.AudioManager
 import android.media.SoundPool
-import android.os.Build
 import android.os.Bundle
-import androidx.appcompat.app.AppCompatActivity
-import com.ajithvgiri.bell.databinding.ActivityMainBinding
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import com.ajithvgiri.bell.compose.BellApp
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlin.math.sqrt
 
-class MainActivity : AppCompatActivity(), SensorEventListener {
+class MainActivity : ComponentActivity(), SensorEventListener {
 
-    companion object{
-        private const val SHAKE_THRESHOLD = 200
-        private const val SHAKE_THRESHOLD_GRAVITY = 2.7f
+    companion object {
+        private const val SHAKE_THRESHOLD_M_S2 = 8.0f
+        private const val SHAKE_REARM_M_S2 = 1.5f
+        private const val SHAKE_REARM_STABLE_MS = 300L
+        private const val GRAVITY_FILTER_ALPHA = 0.8f
     }
 
-    var sensorManager: SensorManager? = null
-    var accelerometer: Sensor? = null
-    lateinit var soundPool:SoundPool
-    private var soundID = 0
-    private var mShakeTimestamp: Long = 0
-    private lateinit var binding: ActivityMainBinding
+    private val ringEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private var sensorManager: SensorManager? = null
+    private var accelerometer: Sensor? = null
+    private var usesLinearAcceleration = false
+    private lateinit var soundPool: SoundPool
+    private var soundId = 0
+    private var soundLoaded = false
+    private var shakeArmed = true
+    private var quietSince = 0L
+    private var gravityX = 0f
+    private var gravityY = 0f
+    private var gravityZ = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
+
+        soundPool = SoundPool.Builder().setMaxStreams(10).build()
+        soundPool.setOnLoadCompleteListener { _, sampleId, status ->
+            if (sampleId == soundId) soundLoaded = status == 0
+        }
+        soundId = soundPool.load(this, R.raw.sound, 1)
 
         sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
-        accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        sensorManager?.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME)
+        accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        usesLinearAcceleration = accelerometer?.type == Sensor.TYPE_LINEAR_ACCELERATION
 
-
-        soundPool = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            SoundPool.Builder().setMaxStreams(10).build()
-        } else {
-            SoundPool(10, AudioManager.STREAM_MUSIC, 1)
+        setContent {
+            BellApp(ringEvents = ringEvents, onRing = ::ring)
         }
-        soundID = soundPool.load(this, R.raw.sound, 1)
-    }
-
-    override fun onPause() {
-        super.onPause()
-        sensorManager?.unregisterListener(this, accelerometer)
     }
 
     override fun onResume() {
         super.onResume()
-        sensorManager?.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME)
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-    }
-
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type == Sensor.TYPE_ACCELEROMETER) {
-            val x = event.values[0]
-            val y = event.values[1]
-            val z = event.values[2]
-            val gX = x / SensorManager.GRAVITY_EARTH
-            val gY = y / SensorManager.GRAVITY_EARTH
-            val gZ = z / SensorManager.GRAVITY_EARTH
-            // gForce will be close to 1 when there is no movement.
-            val gForce: Float = sqrt(gX * gX + gY * gY + gZ * gZ)
-            if (gForce > SHAKE_THRESHOLD_GRAVITY) {
-                val now = System.currentTimeMillis()
-                // ignore shake events too close to each other (500ms)
-                if (mShakeTimestamp + SHAKE_THRESHOLD > now) {
-                    return
-                }
-                mShakeTimestamp = now
-                playSound()
-            }
+        accelerometer?.let { sensor ->
+            sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
         }
     }
 
-    private fun playSound(){
-        binding.animationView.playAnimation()
-        soundPool.play(soundID,1F, 1F, 1, 0, 1F)
+    override fun onPause() {
+        sensorManager?.unregisterListener(this)
+        super.onPause()
     }
+
+    override fun onDestroy() {
+        sensorManager?.unregisterListener(this)
+        if (::soundPool.isInitialized) soundPool.release()
+        super.onDestroy()
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        val sensorEvent = event ?: return
+        if (sensorEvent.sensor.type != accelerometer?.type) return
+
+        val acceleration = if (usesLinearAcceleration) {
+            magnitude(sensorEvent.values[0], sensorEvent.values[1], sensorEvent.values[2])
+        } else {
+            // Remove gravity with a low-pass filter when linear acceleration
+            // is unavailable. This detects ordinary hand shakes reliably.
+            gravityX = GRAVITY_FILTER_ALPHA * gravityX +
+                (1f - GRAVITY_FILTER_ALPHA) * sensorEvent.values[0]
+            gravityY = GRAVITY_FILTER_ALPHA * gravityY +
+                (1f - GRAVITY_FILTER_ALPHA) * sensorEvent.values[1]
+            gravityZ = GRAVITY_FILTER_ALPHA * gravityZ +
+                (1f - GRAVITY_FILTER_ALPHA) * sensorEvent.values[2]
+            magnitude(
+                sensorEvent.values[0] - gravityX,
+                sensorEvent.values[1] - gravityY,
+                sensorEvent.values[2] - gravityZ,
+            )
+        }
+        val now = System.currentTimeMillis()
+        if (acceleration > SHAKE_THRESHOLD_M_S2) {
+            quietSince = 0L
+            if (shakeArmed) {
+                shakeArmed = false
+                ring()
+            }
+            return
+        }
+
+        // Do not arm again until the device has been mostly still. This makes
+        // one deliberate hand movement produce one bell strike.
+        if (!shakeArmed && acceleration < SHAKE_REARM_M_S2) {
+            if (quietSince == 0L) quietSince = now
+            if (now - quietSince >= SHAKE_REARM_STABLE_MS) {
+                shakeArmed = true
+                quietSince = 0L
+            }
+        } else if (acceleration >= SHAKE_REARM_M_S2) {
+            quietSince = 0L
+        }
+    }
+
+    private fun ring() {
+        ringEvents.tryEmit(Unit)
+        if (soundLoaded) soundPool.play(soundId, 1f, 1f, 1, 0, 1f)
+    }
+
+    private fun magnitude(x: Float, y: Float, z: Float): Float =
+        sqrt(x * x + y * y + z * z)
+
 }
